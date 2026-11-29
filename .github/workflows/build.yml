@@ -103,12 +103,15 @@ jobs:
   deploy:
     if: startsWith(github.ref, 'refs/tags/cherry')
     needs: build
-    uses: conduit-ucpi/deploy/.github/workflows/deploy.yml@ec7d5cf4f2dac2fdac6d04eeef1de42b06383506
+    uses: conduit-ucpi/deploy/.github/workflows/deploy.yml@48b4c656b8ec15c2ea20c135d469ad62925830d3
     permissions:
       contents: read
       packages: read
-    # Required: without it a called workflow sees none of the environment's secrets.
-    secrets: inherit
+    # This repo is in another GitHub account from conduit-ucpi/deploy, and `secrets: inherit`
+    # passes nothing across accounts. The lane key is therefore a REPOSITORY secret here, passed
+    # in by name. It is the only secret the deploy needs.
+    secrets:
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
     with:
       environment: cherry
       image: ${{ needs.build.outputs.image }}
