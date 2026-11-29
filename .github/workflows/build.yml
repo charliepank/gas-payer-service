@@ -17,18 +17,12 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  # No environment: the build (Gradle, plugins, every dependency's code) never has a deploy secret
+  # in reach. Only the deploy job below runs in one.
   build:
     runs-on: ubuntu-latest
-    environment: >-
-      ${{
-        startsWith(github.ref, 'refs/tags/v') && 'production' ||
-        startsWith(github.ref, 'refs/tags/avalancheFuji') && 'avalancheFuji' ||
-        startsWith(github.ref, 'refs/tags/baseDev') && 'baseDev' ||
-        startsWith(github.ref, 'refs/tags/cherry') && 'cherry' ||
-        startsWith(github.ref, 'refs/tags/test') && 'test' ||
-        startsWith(github.ref, 'refs/tags/avalanche') && 'avalanche' ||
-        'development'
-      }}
+    outputs:
+      image: ${{ steps.image.outputs.image }}
     permissions:
       contents: read
       packages: write
@@ -82,6 +76,7 @@ jobs:
       id: image
       run: |
         IMAGE="${REGISTRY}/${IMAGE_NAME,,}:${GITHUB_SHA::7}"
+        echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
         if docker buildx imagetools inspect "$IMAGE" >/dev/null 2>&1; then
           echo "$IMAGE exists; it will be deployed, not rebuilt."
           echo "exists=true" >> "$GITHUB_OUTPUT"
@@ -99,58 +94,32 @@ jobs:
         tags: ${{ steps.meta.outputs.tags }}
         labels: ${{ steps.meta.outputs.labels }}
 
-    - name: Deploy to VM
-      if: github.event_name != 'pull_request'
-      run: |
-        set -o pipefail
-
-        # The key is held in an agent, never written to disk. `ssh -i` takes a
-        # path and has no way to accept a key as a string, so the choice is a
-        # file or an agent - and a file left in ~/.ssh stays readable by every
-        # later step in the job, including any third-party action.
-        # printf, not echo: ssh-add rejects a key without a trailing newline.
-        eval "$(ssh-agent -s)" > /dev/null
-        trap 'ssh-agent -k > /dev/null 2>&1 || true' EXIT
-        printf '%s\n' "${{ secrets.SSH_PRIVATE_KEY }}" | ssh-add - 2>/dev/null \
-          || { echo "Could not load SSH_PRIVATE_KEY into the agent" >&2; exit 1; }
-
-        mkdir -p ~/.ssh
-        ssh-keyscan -H ${{ vars.VM_IP }} >> ~/.ssh/known_hosts
-
-        # `bash -s` takes the script on stdin; docker login reads its password
-        # from a pipe, so it does not eat the heredoc.
-        ssh -o BatchMode=yes -o ServerAliveInterval=15 \
-            -l gituser ${{ vars.VM_IP }} bash -s <<'REMOTE'
-        # Fail before the running container is stopped, so a bad pull leaves
-        # the current version serving instead of taking the box down.
-        set -e
-
-        # Login to GitHub Container Registry
-        echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-
-        # Pull the new image using the tag created by metadata action
-        docker pull ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
-
-        # Stop and remove existing container (ignore errors if container doesn't exist)
-        docker stop ${{ vars.SERVICE_NAME }} 2>/dev/null || true
-        docker rm ${{ vars.SERVICE_NAME }} 2>/dev/null || true
-
-        # Run new container
-        docker run -d \
-          --name ${{ vars.SERVICE_NAME }} \
-          --network webnet \
-          --restart unless-stopped \
-          --memory=250m \
-          -v ${{ secrets.CONFIG_DIR }}:/app/config:ro \
-          -e BLOCKCHAIN_RPC_URL="${{ vars.BLOCKCHAIN_RPC_URL }}" \
-          -e BLOCKCHAIN_CHAIN_ID="${{ vars.BLOCKCHAIN_CHAIN_ID }}" \
-          -e GAS_PAYER_CONTRACT_ADDRESS="${{ vars.GAS_PAYER_CONTRACT_ADDRESS }}" \
-          -e GAS_PRICE_MULTIPLIER="${{ vars.GAS_PRICE_MULTIPLIER }}" \
-          -e MAX_GAS_LIMIT="${{ vars.MAX_GAS_LIMIT }}" \
-          -e MAX_GAS_COST_WEI="${{ vars.MAX_GAS_COST_WEI }}" \
-          -e MAX_GAS_PRICE_MULTIPLIER="${{ vars.MAX_GAS_PRICE_MULTIPLIER }}" \
-          -e SECURITY_CONFIG_FILE="/app/config/security-config.json" \
-          -e LOGGING_LEVEL="${{ vars.LOGGING_LEVEL }}" \
-          -e JAVA_OPTS="-Xmx80m -Xms80m -XX:MaxMetaspaceSize=80m -XX:CompressedClassSpaceSize=20m -XX:ReservedCodeCacheSize=20m -XX:+UseSerialGC -XX:MaxRAM=200m -Xss256k -XX:+TieredCompilation -XX:TieredStopAtLevel=1 -XX:MaxDirectMemorySize=10m" \
-          ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
-        REMOTE
+  # The standard deploy: conduit-ucpi/deploy, pinned by commit, to the second box (84.32.22.93).
+  # Only cherry* tags deploy, as `gas-payer-service` (Base mainnet); the avalanche/baseDev lanes
+  # are retired. The box runs only its stabledrop-deploy script for this key, and the config
+  # directory (security-config.json, read-only) is mounted by the box's own conf, not by CI.
+  # Unhealthy -> the previous container is put back. NAME= passes an empty value when unset, as
+  # the old `-e NAME="${{ vars.NAME }}"` did.
+  deploy:
+    if: startsWith(github.ref, 'refs/tags/cherry')
+    needs: build
+    uses: conduit-ucpi/deploy/.github/workflows/deploy.yml@ec7d5cf4f2dac2fdac6d04eeef1de42b06383506
+    permissions:
+      contents: read
+      packages: read
+    # Required: without it a called workflow sees none of the environment's secrets.
+    secrets: inherit
+    with:
+      environment: cherry
+      image: ${{ needs.build.outputs.image }}
+      env-vars: |
+        BLOCKCHAIN_RPC_URL
+        BLOCKCHAIN_CHAIN_ID
+        GAS_PAYER_CONTRACT_ADDRESS
+        GAS_PRICE_MULTIPLIER
+        MAX_GAS_LIMIT
+        MAX_GAS_COST_WEI
+        MAX_GAS_PRICE_MULTIPLIER
+        SECURITY_CONFIG_FILE=/app/config/security-config.json
+        LOGGING_LEVEL=
+        JAVA_OPTS=-Xmx80m -Xms80m -XX:MaxMetaspaceSize=80m -XX:CompressedClassSpaceSize=20m -XX:ReservedCodeCacheSize=20m -XX:+UseSerialGC -XX:MaxRAM=200m -Xss256k -XX:+TieredCompilation -XX:TieredStopAtLevel=1 -XX:MaxDirectMemorySize=10m
