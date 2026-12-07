@@ -32,7 +32,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-reactor")
 
     // Blockchain Relay Utility
-    implementation("com.github.charliepank:blockchain-relay-utility:v8.0.0")
+    implementation("com.github.charliepank:blockchain-relay-utility:v8.1.0")
 
     // Web3j for blockchain interaction (needed for Credentials class)
     implementation("org.web3j:core:4.12.2")
